@@ -10,6 +10,7 @@
    BIRTHDAY_CHANNEL=#tech-product
    ANTHROPIC_API_KEY=sk-ant-...   # opcional, para respuestas con IA real
    GIPHY_API_KEY=tu-key-de-giphy  # opcional — sin esto usa una key pública de prueba con límite bajo
+   OPENAI_API_KEY=sk-...          # opcional — para que Elvis mande notas de voz
    KUDOS_CHANNELS=#tech-product,#product-releases-and-updates  # opcional — canales que lee para los kudos
    KUDOS_LOOKBACK_DAYS=3          # opcional — cuántos días hacia atrás revisa
    ```
@@ -27,6 +28,13 @@ Para que funcione:
 - Si los deploys se anuncian en otro canal, agrégalo a `KUDOS_CHANNELS`.
 
 Prueba manual: `node index.js --test-kudos`.
+
+## Notas de voz
+
+Si en un DM o una mención le piden un audio ("mándame un audio", "dilo en audio", "manda um áudio", "nota de voz"...), Elvis contesta con una nota de voz en el idioma en que le escribieron, con voz de barítono grave y teatral. La voz sale de OpenAI TTS (modelo `gpt-4o-mini-tts`, voz `onyx`); se pueden cambiar con `OPENAI_TTS_MODEL` y `OPENAI_TTS_VOICE`.
+
+- Necesita `OPENAI_API_KEY` (y `ANTHROPIC_API_KEY` para escribir lo que va a decir). Sin la de OpenAI contesta por escrito y avisa que le falta la voz.
+- Usa el scope `files:write` de la app de Slack para subir el audio.
 
 ## Anuncio de regreso (una sola vez)
 
@@ -53,7 +61,7 @@ Este proceso necesita quedarse corriendo 24/7 (Socket Mode mantiene una conexió
    docker push <account-id>.dkr.ecr.<region>.amazonaws.com/elvis-cocho:latest
    ```
 3. Corre como servicio en ECS Fargate (1 task, sin load balancer ni puertos expuestos — solo hace conexiones salientes) o, si prefieren algo más simple, en la misma EC2 donde ya corre otro servicio interno, con `docker run -d --restart unless-stopped --env-file .env elvis-cocho`.
-4. Las variables de entorno (`SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN`, `BIRTHDAY_CHANNEL`, `ANTHROPIC_API_KEY`, `KUDOS_CHANNELS`) van como secrets/env vars del task, nunca hardcodeadas en la imagen.
+4. Las variables de entorno (`SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN`, `BIRTHDAY_CHANNEL`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `KUDOS_CHANNELS`) van como secrets/env vars del task, nunca hardcodeadas en la imagen.
 
 Quien tenga permisos de IAM/ECR para esto en tu org es, según lo que manejas, Alejandro Varela (Cloud & Infra).
 
