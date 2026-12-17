@@ -2,6 +2,7 @@
 // 1) Responde en DM con personalidad (usa Claude si hay API key, si no, respuestas armadas).
 // 2) Todos los días revisa cumpleaños y explota #tech-product con felicitaciones.
 // 3) De lunes a viernes lee los canales de los últimos días y felicita a 1-3 personas por lo que entregaron.
+// 4) Si se lo piden en DM o mención, contesta con una nota de voz grave (OpenAI TTS).
 
 require("dotenv").config();
 const { App } = require("@slack/bolt");
@@ -10,6 +11,7 @@ const birthdays = require("./birthdays.json");
 
 const CHANNEL = process.env.BIRTHDAY_CHANNEL || "#tech-product";
 const ANTHROPIC_API_KEY = process.env.ANTHROPIC_API_KEY; // opcional
+const OPENAI_API_KEY = process.env.OPENAI_API_KEY; // opcional, solo para las notas de voz
 
 const app = new App({
   token: process.env.SLACK_BOT_TOKEN, // xoxb-...
@@ -158,13 +160,91 @@ async function askClaudeConversational(key, userText) {
   return reply;
 }
 
+// --- Notas de voz: si alguien pide un audio, Elvis contesta hablando (OpenAI TTS) ---
+const TTS_MODEL = process.env.OPENAI_TTS_MODEL || "gpt-4o-mini-tts";
+const TTS_VOICE = process.env.OPENAI_TTS_VOICE || "onyx"; // la voz más grave de OpenAI
+const VOICE_INSTRUCTIONS = `Voz masculina de barítono muy grave, profunda y aterciopelada, con un toque
+ronco. Estilo de crooner latino teatral y seductor: habla despacio, con pausas dramáticas, mucha presencia,
+calidez y un poco de picardía, como si estuviera en un escenario con micrófono. Si el texto está en
+portugués, habla en portugués de Brasil con la misma voz; si está en español, en español neutro.`;
+
+const AUDIO_REQUEST_RE = /\b(audio|audios|nota de voz|notas de voz|mensaje de voz|mensagem de voz|voice note|en voz alta|em voz alta)\b/i;
+
+function wantsAudio(text) {
+  const normalized = (text || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+  return AUDIO_REQUEST_RE.test(normalized);
+}
+
+const AUDIO_PROMPT_SUFFIX = `
+
+(Esta persona te pidió un AUDIO: tu respuesta se va a convertir en nota de voz. Escribe solo lo que
+dirías hablando, en el idioma en que te escribió: sin emojis, sin asteriscos ni formato, sin menciones
+<@...>, sin enlaces, máximo 4 frases. No digas que eres un texto ni que no puedes mandar audios.)`;
+
+function cleanForSpeech(text) {
+  return text
+    .replace(/<@[^>]+>/g, "")
+    .replace(/<([^|>]+)\|([^>]+)>/g, "$2")
+    .replace(/<[^>]+>/g, "")
+    .replace(/:[a-z0-9_+-]+:/gi, "")
+    .replace(/[\p{Extended_Pictographic}\uFE0F\u200D]/gu, "")
+    .replace(/[*_~`]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+async function synthesizeSpeech(text) {
+  const res = await fetch("https://api.openai.com/v1/audio/speech", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${OPENAI_API_KEY}` },
+    body: JSON.stringify({
+      model: TTS_MODEL,
+      voice: TTS_VOICE,
+      input: text.slice(0, 4000),
+      instructions: VOICE_INSTRUCTIONS,
+      response_format: "mp3",
+    }),
+  });
+  if (!res.ok) throw new Error(`OpenAI TTS respondió ${res.status}: ${await res.text()}`);
+  return Buffer.from(await res.arrayBuffer());
+}
+
+async function sendVoiceNote({ client, channel, thread_ts, text }) {
+  const audio = await synthesizeSpeech(cleanForSpeech(text));
+  await client.files.uploadV2({
+    channel_id: channel,
+    ...(thread_ts ? { thread_ts } : {}),
+    file: audio,
+    filename: "elvis-cocho.mp3",
+    title: "Nota de voz de Elvis Cocho",
+    initial_comment: "🎤🔥",
+  });
+}
+
+// Contesta pidiendo el texto a Claude y lo manda como nota de voz. Si algo falla, contesta por escrito.
+async function replyWithVoice({ client, say, channel, thread_ts, memoryKey, prompt }) {
+  const reply = await askClaudeConversational(memoryKey, prompt + AUDIO_PROMPT_SUFFIX);
+  if (!OPENAI_API_KEY) {
+    await say({ text: `🎤 Todavía no tengo mi voz conectada (falta la OPENAI_API_KEY), así que va por escrito:\n${reply}`, ...(thread_ts ? { thread_ts } : {}) });
+    return;
+  }
+  try {
+    await sendVoiceNote({ client, channel, thread_ts, text: reply });
+    console.log(`🎤 Nota de voz enviada en ${channel}`);
+  } catch (err) {
+    console.error("No se pudo mandar la nota de voz, va por escrito:", err);
+    await say({ text: reply, ...(thread_ts ? { thread_ts } : {}) });
+  }
+}
+
 // --- Handler de DMs ---
 app.message(async ({ message, say, client }) => {
   if (message.channel_type !== "im" || message.subtype) return;
 
   const text = (message.text || "").toLowerCase();
+  const audioRequested = ANTHROPIC_API_KEY && wantsAudio(message.text);
 
-  if (text.includes("cumple") || text.includes("birthday")) {
+  if (!audioRequested && (text.includes("cumple") || text.includes("birthday"))) {
     await say(nextBirthdayReply());
     return;
   }
@@ -186,6 +266,10 @@ app.message(async ({ message, say, client }) => {
         isFirstMessage && senderName
           ? `Esta persona se llama ${senderName} y te escribió: "${message.text}"`
           : message.text;
+      if (audioRequested) {
+        await replyWithVoice({ client, say, channel: message.channel, memoryKey, prompt: promptConNombre });
+        return;
+      }
       const reply = await askClaudeConversational(memoryKey, promptConNombre);
       await say(reply);
       return;
@@ -219,6 +303,10 @@ app.event("app_mention", async ({ event, say, client }) => {
 "${textoLimpio}". IMPORTANTE: esto es un canal público, no un DM privado — NO uses apodos cariñosos
 fijos como "Mi Corazón" ni "my friend" aquí; dirígete a ella por su nombre real de forma natural.`
           : textoLimpio || "Te mencionaron en el canal sin escribir nada más.";
+      if (wantsAudio(textoLimpio)) {
+        await replyWithVoice({ client, say, channel: event.channel, thread_ts: event.ts, memoryKey, prompt });
+        return;
+      }
       const reply = await askClaudeConversational(memoryKey, prompt);
       await say({ text: reply, thread_ts: event.ts });
       return;
@@ -628,7 +716,7 @@ async function postReturnAnnouncement() {
   }
 
   await app.start();
-  console.log("🎤 Elvis Cocho está en el escenario — DMs, cumpleaños y kudos activos. [BUILD: sin-autos-v4]");
+  console.log("🎤 Elvis Cocho está en el escenario — DMs, cumpleaños, kudos y notas de voz activos. [BUILD: sin-autos-v4]");
 
   if (process.argv.includes("--test-now")) {
     await checkBirthdaysAndPost();
